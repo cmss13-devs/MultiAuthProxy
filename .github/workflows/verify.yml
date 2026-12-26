@@ -1,0 +1,16 @@
+name: Verify Docker auth routing
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  routing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: docker compose config --quiet
+      - run: dotnet publish -c Release -o "$RUNNER_TEMP/proxy"
+      - run: python3 tests/check_routes.py "$RUNNER_TEMP/proxy/Content.MultiAuthProxy.dll"
+      - run: docker compose build

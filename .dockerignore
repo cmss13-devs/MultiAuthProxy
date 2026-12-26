@@ -1,0 +1,4 @@
+*
+!*.cs
+!Content.MultiAuthProxy.csproj
+!Directory.Packages.props

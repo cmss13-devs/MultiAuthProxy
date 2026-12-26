@@ -51,5 +51,11 @@ Module.symvers
 Mkfile.old
 dkms.conf
 
+# .NET build outputs and local routing state
+/bin/
+/obj/
+/player-store.json*
+/store/
+
 # debug information files
 *.dwo

@@ -1,6 +1,7 @@
 {
   "AuthServers": [
     "https://auth.spacestation14.com/",
+    "https://db.cm-ss13.com/api/ss14auth/",
     "https://auth.playss14.com/"
   ],
   "TimeoutMs": 2000,

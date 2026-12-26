@@ -46,7 +46,10 @@ var listen = builder.Configuration.GetValue("Listen", "http://localhost:9119");
 const int HttpTimeoutMultiplier = 4;
 
 // Must exceed the timeoutMs, so a cancel comes from CTS rather than the HttpClient timeout
-var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(timeoutMs * HttpTimeoutMultiplier) };
+var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+{
+    Timeout = TimeSpan.FromMilliseconds(timeoutMs * HttpTimeoutMultiplier)
+};
 
 var store = new PlayerStore(storePath, cacheTtl);
 store.Load(logger);
@@ -66,13 +69,19 @@ app.Lifetime.ApplicationStopping.Register(() =>
 
 app.MapGet("/api/session/hasJoined", async (string hash, string userId, string? serverUrl, CancellationToken ct) =>
 {
-    // Cached server first
+    if (!Guid.TryParse(userId, out var requestedId) || requestedId == Guid.Empty)
+        return Results.BadRequest();
+    userId = requestedId.ToString("D");
+
+    // A persisted hint must never re-enable a removed broker after rollback.
     var cached = store.GetById(userId);
-    if (cached != null)
+    if (cached != null && authServers.Contains(cached.Server))
     {
         try
         {
-            var result = await CheckServer(cached.Server, ct);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(timeoutMs);
+            var result = await CheckServer(cached.Server, deadline.Token);
             if (result?.RawBody != null)
             {
                 logger.LogDebug("hasJoined userId={UserId} served from store auth={Server}", userId, cached.Server);
@@ -80,7 +89,7 @@ app.MapGet("/api/session/hasJoined", async (string hash, string userId, string? 
                 return Results.Bytes(result.Value.RawBody, "application/json");
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             logger.LogWarning(ex, "hasJoined cached auth={Server} failed for userId={UserId}; falling back to fan-out", cached.Server, userId);
         }
@@ -91,7 +100,8 @@ app.MapGet("/api/session/hasJoined", async (string hash, string userId, string? 
 
 
     // Multiplexer
-    var winner = await FirstValid(authServers, CheckServer, ct, timeoutMs, logger);
+    var remaining = authServers.Where(s => s != cached?.Server).ToArray();
+    var winner = remaining.Length == 0 ? null : await FirstValid(remaining, CheckServer, ct, timeoutMs, logger);
     if (winner?.RawBody != null)
     {
         if (cached != null && cached.Server != winner.Value.Server)
@@ -110,7 +120,7 @@ app.MapGet("/api/session/hasJoined", async (string hash, string userId, string? 
 
     async Task<(byte[]? RawBody, string Server, string? UserName)?> CheckServer(string server, CancellationToken token)
     {
-        var url = $"{server}/api/session/hasJoined?hash={hash}&userId={userId}";
+        var url = $"{server}/api/session/hasJoined?hash={Uri.EscapeDataString(hash)}&userId={userId}";
         if (serverUrl != null)
             url += $"&serverUrl={Uri.EscapeDataString(serverUrl)}";
 
@@ -128,10 +138,13 @@ app.MapGet("/api/session/hasJoined", async (string hash, string userId, string? 
         using var doc = JsonDocument.Parse(body);
         if (doc.RootElement.TryGetProperty("isValid", out var isValid) && isValid.GetBoolean())
         {
-            logger.LogDebug("hasJoined auth={Server} userId={UserId} valid=true", server, userId);
-            var userName = doc.RootElement.TryGetProperty("userData", out var ud)
-                && ud.TryGetProperty("userName", out var un)
-                ? un.GetString() : null;
+            if (!doc.RootElement.TryGetProperty("userData", out var ud)
+                || !ud.TryGetProperty("userId", out var uid) || !uid.TryGetGuid(out var confirmed)
+                || confirmed != requestedId || !ud.TryGetProperty("userName", out var un)
+                || string.IsNullOrWhiteSpace(un.GetString()))
+                return null;
+
+            var userName = un.GetString();
             return (body, server, userName);
 
         }
@@ -194,7 +207,7 @@ static async Task<T?> FirstValid<T>(
 }
 
 static string[] Prefer(string[] servers, PlayerRecord? record) =>
-    record == null ? servers : new[] { record.Server }.Concat(servers.Where(s => s != record.Server)).ToArray();
+    record == null || !servers.Contains(record.Server) ? servers : new[] { record.Server }.Concat(servers.Where(s => s != record.Server)).ToArray();
 
 static async Task<IResult> ProxyQuery(
     string[] servers, HttpClient http,
@@ -213,8 +226,20 @@ static async Task<IResult> ProxyQuery(
             using var resp = await http.GetAsync(url, ct);
             if (resp.IsSuccessStatusCode)
             {
+                // A missing API route can be answered by the account portal's HTML fallback.
+                var body = await resp.Content.ReadAsByteArrayAsync(ct);
+                using var doc = JsonDocument.Parse(body);
+                if (!doc.RootElement.TryGetProperty("userId", out var id) || !id.TryGetGuid(out var guid)
+                    || !doc.RootElement.TryGetProperty("userName", out var name)
+                    || string.IsNullOrWhiteSpace(name.GetString()))
+                    continue;
+                if (endpointLabel == "query/userid"
+                    ? !Guid.TryParse(lookupValue, out var expected) || guid != expected
+                    : !string.Equals(name.GetString(), lookupValue, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
                 logger.LogInformation("{Endpoint} lookup={LookupValue} servedBy={Server}", endpointLabel, lookupValue, server);
-                return Results.Content(await resp.Content.ReadAsStringAsync(ct), "application/json");
+                return Results.Bytes(body, "application/json");
             }
 
             logger.LogDebug("Query auth={Server} returned {StatusCode}", server, (int)resp.StatusCode);
